@@ -21,6 +21,9 @@ pwnscan = "pwnscan.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"pwnscan.web" = ["*.html"]
+
 [tool.setuptools.data-files]
 "share/pwnscan/ghidra_scripts" = ["ghidra_scripts/PwnscanExport.java", "ghidra_scripts/PwnscanExport.py"]
 

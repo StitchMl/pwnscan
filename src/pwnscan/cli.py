@@ -25,6 +25,7 @@ from .report import (
     render_text,
     use_color,
 )
+from .webui import serve_webui
 
 
 def parser() -> argparse.ArgumentParser:
@@ -34,7 +35,8 @@ def parser() -> argparse.ArgumentParser:
         "  pwnscan ./challenge --ghidra-auto --ghidra-cache\n"
         "  pwnscan ./challenge --ghidra ./challenge.ghidra.json --min-severity medium\n"
         "  pwnscan ./challenges_dir/ --min-severity medium\n"
-        "  pwnscan ./challenges_dir/ --format json --pretty -o triage.json"
+        "  pwnscan ./challenges_dir/ --format json --pretty -o triage.json\n"
+        "  pwnscan --gui"
     )
     result = argparse.ArgumentParser(
         prog="pwnscan",
@@ -42,7 +44,10 @@ def parser() -> argparse.ArgumentParser:
         epilog=examples,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    result.add_argument("target", type=Path, help="ELF, PE, or Mach-O file, or a directory for batch triage (auto-pairs <file>.ghidra.json)")
+    result.add_argument("target", nargs="?", type=Path, help="ELF, PE, or Mach-O file, or a directory for batch triage (auto-pairs <file>.ghidra.json)")
+    result.add_argument("--gui", action="store_true", help="launch local browser-based triage UI on 127.0.0.1")
+    result.add_argument("--port", type=int, default=0, help="with --gui, TCP port on 127.0.0.1 (default: 0 for ephemeral)")
+    result.add_argument("--no-browser", action="store_true", help="with --gui, do not automatically open the browser")
     result.add_argument("--format", choices=("text", "json", "markdown"), default="text", dest="output_format")
     result.add_argument("--pretty", action="store_true", help="indent JSON output")
     result.add_argument("--color", choices=("auto", "always", "never"), default="auto")
@@ -226,8 +231,34 @@ def _run_batch(args: argparse.Namespace) -> int:
     return 3 if _has_fail_severity(args, reports) else 0
 
 
+def _run_gui(args: argparse.Namespace) -> int:
+    if args.target is not None and not args.target.is_file() and not args.target.is_dir():
+        print("pwnscan: target is not a file: %s" % args.target, file=sys.stderr)
+        return 2
+    if args.ghidra_timeout < 1:
+        print("pwnscan: --ghidra-timeout must be positive", file=sys.stderr)
+        return 2
+    try:
+        return serve_webui(
+            port=args.port,
+            open_browser=not args.no_browser,
+            initial_target=args.target,
+            ghidra_home=args.ghidra_home,
+            ghidra_script=args.ghidra_script,
+            ghidra_timeout=args.ghidra_timeout,
+        )
+    except (OSError, ValueError) as exc:
+        print("pwnscan: %s" % exc, file=sys.stderr)
+        return 2
+
+
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
+    if args.gui:
+        return _run_gui(args)
+    if args.target is None:
+        print("pwnscan: target is required unless --gui is specified", file=sys.stderr)
+        return 2
     if not args.target.is_file() and not args.target.is_dir():
         print("pwnscan: target is not a file: %s" % args.target, file=sys.stderr)
         return 2
