@@ -7,3 +7,4 @@ dist/
 *.egg-info/
 .coverage
 coverage.xml
+report.json
