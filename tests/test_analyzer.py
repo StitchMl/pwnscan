@@ -423,11 +423,11 @@ def test_ghidra_pie_image_base_and_dat_symbol_resolve_plt_and_strip_versions(tmp
             },
         ],
     }), encoding="utf-8")
-    merged = _merge_ghidra(info(metadata={"plt_addresses": {"0x1110": "free", "0x1130": "puts"}}), export)
+    merged = _merge_ghidra(info(metadata={"image_base": 0, "plt_addresses": {"0x1110": "free", "0x1130": "puts"}}), export)
     assert merged.metadata["parsed_imports"] == ["free"]
     uaf = next(item for item in analyze(merged) if item.id == "PWN-HEAP-002")
     assert "puts" in uaf.evidence[0]
-    assert "00101731" in uaf.evidence[0]
+    assert "00001731" in uaf.evidence[0]
 
 
 def test_fortify_source_disabled_and_chk_format_argument():
@@ -675,7 +675,7 @@ def test_ghidra_fun_label_resolves_with_pie_image_base(tmp_path):
             "arguments": [dynamic("ptr")],
         }],
     }), encoding="utf-8")
-    merged = _merge_ghidra(info(metadata={"plt_addresses": {"0x1110": "free"}}), export)
+    merged = _merge_ghidra(info(metadata={"image_base": 0, "plt_addresses": {"0x1110": "free"}}), export)
     assert merged.metadata["ghidra"]["calls"][0]["to"] == "free"
     assert merged.metadata["parsed_imports"] == ["free"]
 
@@ -841,6 +841,7 @@ def test_merge_ghidra_recovers_format_string_from_elf_string_addresses(tmp_path)
     }), encoding="utf-8")
     merged = _merge_ghidra(
         info(metadata={
+            "image_base": 0,
             "plt_addresses": {"0x11d0": "__isoc99_scanf"},
             "string_addresses": {"%127s": [0x2129]},
         }),
@@ -1684,3 +1685,156 @@ def test_scanf_posix_m_modifier_is_bounded_and_wide_char_conversion_is_checked()
         ]}},
     ))
     assert not any(item.id == "PWN-BOF-001" for item in exact_c_safe)
+
+
+def test_ghidra_address_delta_uses_both_image_bases():
+    from pwnscan.analyzer import _ghidra_address_delta
+
+    assert _ghidra_address_delta(info(metadata={"image_base": 0}), {"image_base": "00100000"}) == 0x100000
+    assert _ghidra_address_delta(info(metadata={"image_base": 0x400000}), {"image_base": "00400000"}) == 0
+    assert _ghidra_address_delta(info(image_base=0x140000000), {"image_base": "0000000140000000"}) == 0
+    assert _ghidra_address_delta(info(metadata={"image_base": 0}), {}) == 0
+    assert _ghidra_address_delta(info(), {"image_base": "00100000"}) == 0
+
+
+def test_merge_ghidra_rebases_pie_addresses_to_file_convention(tmp_path):
+    from pwnscan.analyzer import _merge_ghidra
+
+    export = tmp_path / "pie_export.json"
+    export.write_text(json.dumps({
+        "schema": "pwnscan-ghidra/v1",
+        "image_base": "00100000",
+        "functions": [
+            {"name": "main", "entry": "00101200"},
+            {"name": "helper", "entry": "00101300"},
+        ],
+        "imports": [],
+        "calls": [{
+            "from": "00101731",
+            "function": "main",
+            "to": "FUN_00101110",
+            "indirect": False,
+            "target": {"kind": "dynamic", "repr": "(ram, 0x101110, 8)", "size": 8},
+            "arguments": [
+                {"kind": "address_constant", "address": "00102129", "value": 0x102129, "writable": False,
+                 "repr": "(unique, 0x10000031, 8)"},
+                {"kind": "stack", "stack_offset": -152, "repr": "(stack, 0x0, 8)"},
+                {"kind": "constant", "value": 64},
+            ],
+        }],
+        "cfg": {"main": {"blocks": {"0": [1], "1": []},
+                         "guards": [{"block": 0, "op": "INT_LESS", "var": "repr:(ram, 0x101110, 8)"}]}},
+    }), encoding="utf-8")
+    merged = _merge_ghidra(info(metadata={"image_base": 0, "symbol_addresses": {"main": 0x1200}}), export)
+    ghidra = merged.metadata["ghidra"]
+    assert ghidra["address_delta"] == 0x100000
+    assert merged.metadata["symbol_addresses"] == {"helper": 0x1300, "main": 0x1200}
+    call = ghidra["calls"][0]
+    assert call["from"] == "00001731"
+    assert call["to"] == "FUN_00001110"
+    assert call["target"]["repr"] == "(ram, 0x1110, 8)"
+    address_arg, stack_arg, const_arg = call["arguments"]
+    assert address_arg["address"] == "00002129"
+    assert address_arg["value"] == 0x2129
+    assert address_arg["repr"] == "(unique, 0x10000031, 8)"
+    assert stack_arg["stack_offset"] == -152
+    assert stack_arg["repr"] == "(stack, 0x0, 8)"
+    assert const_arg["value"] == 64
+    guard = ghidra["cfg"]["main"]["guards"][0]
+    assert guard["var"] == "repr:(ram, 0x1110, 8)"
+    assert ghidra["cfg"]["main"]["blocks"] == {"0": [1], "1": []}
+
+
+def test_merge_ghidra_nonpie_zero_delta_leaves_addresses_untouched(tmp_path):
+    from pwnscan.analyzer import _merge_ghidra
+
+    export = tmp_path / "export.json"
+    export.write_text(json.dumps({
+        "schema": "pwnscan-ghidra/v1",
+        "image_base": "00400000",
+        "functions": [{"name": "main", "entry": "00401200"}],
+        "imports": [],
+        "calls": [{
+            "from": "00401731",
+            "function": "main",
+            "to": "FUN_00401110",
+            "target": {"kind": "dynamic", "repr": "(ram, 0x401110, 8)", "size": 8},
+            "arguments": [{"kind": "address_constant", "address": "00402129", "value": 0x402129, "writable": False}],
+        }],
+    }), encoding="utf-8")
+    merged = _merge_ghidra(info(metadata={"image_base": 0x400000}), export)
+    ghidra = merged.metadata["ghidra"]
+    assert ghidra["address_delta"] == 0
+    assert ghidra["calls"][0]["from"] == "00401731"
+    assert ghidra["calls"][0]["to"] == "FUN_00401110"
+    assert ghidra["calls"][0]["target"]["repr"] == "(ram, 0x401110, 8)"
+    assert ghidra["calls"][0]["arguments"][0]["address"] == "00402129"
+    assert ghidra["calls"][0]["arguments"][0]["value"] == 0x402129
+    assert merged.metadata["symbol_addresses"] == {"main": 0x401200}
+
+
+def test_merge_ghidra_unknown_file_base_leaves_export_untouched(tmp_path):
+    from pwnscan.analyzer import _merge_ghidra
+
+    export = tmp_path / "export.json"
+    export.write_text(json.dumps({
+        "schema": "pwnscan-ghidra/v1",
+        "image_base": "00100000",
+        "functions": [{"name": "main", "entry": "00101200"}],
+        "imports": [],
+        "calls": [{"from": "00101731", "function": "main", "to": "gets"}],
+    }), encoding="utf-8")
+    merged = _merge_ghidra(info(), export)
+    assert merged.metadata["ghidra"]["address_delta"] == 0
+    assert merged.metadata["ghidra"]["calls"][0]["from"] == "00101731"
+    assert merged.metadata["symbol_addresses"] == {"main": 0x101200}
+
+
+def test_merge_ghidra_follows_manually_rebased_ghidra_project(tmp_path):
+    from pwnscan.analyzer import _merge_ghidra
+
+    export = tmp_path / "rebased_export.json"
+    export.write_text(json.dumps({
+        "schema": "pwnscan-ghidra/v1",
+        "image_base": "00200000",
+        "functions": [{"name": "main", "entry": "00201200"}],
+        "imports": [],
+        "calls": [{"from": "00201731", "function": "main", "to": "gets"}],
+    }), encoding="utf-8")
+    merged = _merge_ghidra(info(metadata={"image_base": 0}), export)
+    assert merged.metadata["ghidra"]["address_delta"] == 0x200000
+    assert merged.metadata["ghidra"]["calls"][0]["from"] == "00001731"
+    assert merged.metadata["symbol_addresses"] == {"main": 0x1200}
+
+
+def test_merge_ghidra_rebases_load_pointer_constants_only(tmp_path):
+    from pwnscan.analyzer import _merge_ghidra
+
+    expression = {
+        "op": "LOAD", "size": 8,
+        "inputs": [
+            {"kind": "constant", "value": 4, "size": 8},
+            {"kind": "constant", "value": 0x101110, "size": 8},
+        ],
+    }
+    export = tmp_path / "pie_export.json"
+    export.write_text(json.dumps({
+        "schema": "pwnscan-ghidra/v1",
+        "image_base": "00100000",
+        "functions": [],
+        "imports": [],
+        "calls": [{
+            "from": "00101731", "function": "main", "to": "free", "indirect": False,
+            "target": {"kind": "dynamic", "repr": "(ram, 0x101110, 8)", "size": 8},
+            "arguments": [
+                {"kind": "dynamic", "repr": "(register, 0x0, 8)", "size": 8, "expression": expression},
+                {"kind": "constant", "value": 0x101110},
+            ],
+        }],
+    }), encoding="utf-8")
+    merged = _merge_ghidra(info(metadata={"image_base": 0}), export)
+    argument, plain_constant = merged.metadata["ghidra"]["calls"][0]["arguments"]
+    inputs = argument["expression"]["inputs"]
+    assert inputs[0]["value"] == 4
+    assert inputs[1]["value"] == 0x1110
+    assert plain_constant["value"] == 0x101110

@@ -9,7 +9,7 @@ import urllib.request
 from contextlib import contextmanager
 
 import pytest
-from test_parsers import minimal_elf64
+from test_parsers import elf64_with_phdrs, minimal_elf64
 
 from pwnscan.cli import main
 from pwnscan.ghidra import GhidraError, default_cache_path, is_cache_valid
@@ -56,6 +56,7 @@ def test_index_serves_html_with_security_headers_and_csp_nonce():
     html = body.decode("utf-8")
     assert "__CSP_NONCE__" not in html
     assert "pwnscan" in html
+    assert "address_delta" in html
 
 
 def test_api_info_reports_metadata(tmp_path, monkeypatch):
@@ -115,6 +116,34 @@ def test_api_scan_batch_directory_and_ghidra_cache(tmp_path):
     assert by_name["a_chal"]["meta"]["ghidra_merged"] is True
     assert by_name["a_chal"]["meta"]["has_ghidra_cache"] is True
     assert by_name["b_chal"]["meta"]["ghidra_merged"] is False
+
+
+def test_api_scan_pie_exposes_address_convention_data(tmp_path):
+    target = tmp_path / "pie_chal"
+    target.write_bytes(elf64_with_phdrs([(1, 0), (3, 0), (1, 0x1000)], e_type=3, entry=0x1000))
+    sidecar = default_cache_path(target)
+    sidecar.write_text(
+        json.dumps({
+            "schema": "pwnscan-ghidra/v1",
+            "image_base": "00100000",
+            "functions": [{"name": "main", "entry": "00101200"}],
+            "imports": ["gets"],
+            "calls": [{"from": "00101731", "function": "main", "to": "gets"}],
+        }),
+        encoding="utf-8",
+    )
+    with running_server() as (base_url, _server):
+        status, _headers, body = _post_json(f"{base_url}/api/scan", {"path": str(target), "use_ghidra_cache": True})
+    assert status == 200
+    binary = json.loads(body.decode("utf-8"))["reports"][0]["report"]["binary"]
+    meta = binary["metadata"]
+    assert binary["mitigations"]["pie"] is True
+    assert binary["entrypoint"] == 0x1000
+    assert meta["image_base"] == 0
+    assert meta["ghidra"]["image_base"] == "00100000"
+    assert meta["ghidra"]["address_delta"] == 0x100000
+    assert meta["symbol_addresses"]["main"] == 0x1200
+    assert meta["ghidra"]["calls"][0]["from"] == "00001731"
 
 
 def test_api_scan_memory_upload_raw_and_base64():

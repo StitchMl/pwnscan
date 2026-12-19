@@ -246,6 +246,7 @@ def test_macho_symtab_unixstack_initprot_and_fat_rejection():
 
     info = parse_binary(bytes(data))
     assert info.entrypoint == 0x100001200
+    assert info.metadata["image_base"] == 0x100000000
     assert info.mitigations["nx"] is False
     assert info.mitigations["stack_canary"] is False
     assert info.metadata["rwx_sections"] == ["__UNIXSTACK"]
@@ -559,3 +560,49 @@ def test_expanded_x86_and_x86_64_gadget_patterns():
     assert p32["int_0x80"] == b"\xcd\x80"
     assert p32["pop_eax_ret"] == b"\x58\xc3"
     assert p32["pop_ebx_ret"] == b"\x5b\xc3"
+
+
+def elf64_with_phdrs(phdrs, e_type=2, entry=0x401000):
+    data = bytearray(0x200)
+    data[:4] = b"\x7fELF"
+    data[4:6] = b"\x02\x01"
+    data[6] = 1
+    phoff = 0x40
+    struct.pack_into("<HHIQQQIHHHHHH", data, 16, e_type, 62, 1, entry, phoff, 0, 0, 64, 56, len(phdrs), 64, 0, 0)
+    for index, (p_type, vaddr) in enumerate(phdrs):
+        struct.pack_into("<IIQQQQQQ", data, phoff + index * 56, p_type, 4, 0, vaddr, vaddr, 0x100, 0x100, 0x1000)
+    return bytes(data)
+
+
+def elf32_with_phdrs(phdrs, e_type=2, entry=0x8048000):
+    data = bytearray(0x200)
+    data[:4] = b"\x7fELF"
+    data[4:6] = b"\x01\x01"
+    data[6] = 1
+    phoff = 0x34
+    struct.pack_into("<HHIIIIIHHHHHH", data, 16, e_type, 3, 1, entry, phoff, 0, 0, 52, 32, len(phdrs), 40, 0, 0)
+    for index, (p_type, vaddr) in enumerate(phdrs):
+        struct.pack_into("<IIIIIIII", data, phoff + index * 32, p_type, 0, vaddr, vaddr, 0x100, 0x100, 4, 0x1000)
+    return bytes(data)
+
+
+def test_elf_image_base_is_lowest_pt_load_vaddr():
+    info = parse_binary(elf64_with_phdrs([(1, 0x400000), (1, 0x401000), (4, 0x402000)]))
+    assert info.metadata["image_base"] == 0x400000
+    pie = parse_binary(elf64_with_phdrs([(1, 0x1000), (1, 0)], e_type=3, entry=0x1000))
+    assert pie.metadata["image_base"] == 0
+    info32 = parse_binary(elf32_with_phdrs([(1, 0x8048000), (1, 0x8049000)]))
+    assert info32.metadata["image_base"] == 0x8048000
+
+
+def test_elf_without_pt_load_has_unknown_image_base():
+    assert parse_binary(minimal_elf64()).metadata["image_base"] is None
+    assert parse_binary(structured_elf64()).metadata["image_base"] is None
+
+
+def test_pe_image_base_is_exposed_in_metadata():
+    assert parse_binary(minimal_pe64()).metadata["image_base"] == 0x140000000
+
+
+def test_macho_without_text_segment_has_unknown_image_base():
+    assert parse_binary(minimal_macho64()).metadata["image_base"] is None

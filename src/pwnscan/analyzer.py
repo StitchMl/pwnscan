@@ -1682,7 +1682,8 @@ def scan_bytes(data: bytes, target: str = "<memory>") -> ScanReport:
 _AUTO_LABEL_RE = re.compile(r"^(?:FUN|DAT|LAB|SUB|EXT)_([0-9a-fA-F]+)$")
 
 
-def _resolve_candidate_addresses(call: dict, ghidra_base: int) -> List[int]:
+def _resolve_candidate_addresses(call: dict) -> List[int]:
+    """Candidate PLT addresses for an unresolved target, already in file convention."""
     candidates: List[int] = []
     current_to = call.get("to")
     if isinstance(current_to, str):
@@ -1695,33 +1696,28 @@ def _resolve_candidate_addresses(call: dict, ghidra_base: int) -> List[int]:
         match = re.search(r"\(ram,\s*0x([0-9a-fA-F]+)", repr_text)
         if match:
             candidates.append(int(match.group(1), 16))
-    addresses: List[int] = []
-    for addr in candidates:
-        addresses.append(addr)
-        if ghidra_base and addr >= ghidra_base:
-            addresses.append(addr - ghidra_base)
-    return addresses
+    return candidates
 
 
-def _resolve_call_target(call: dict, plt_addresses: dict, ghidra_base: int) -> None:
+def _resolve_call_target(call: dict, plt_addresses: dict) -> None:
     current_to = call.get("to")
     if isinstance(current_to, str) and current_to and not _AUTO_LABEL_RE.match(current_to):
         return
-    for addr in _resolve_candidate_addresses(call, ghidra_base):
+    for addr in _resolve_candidate_addresses(call):
         addr_key = "0x%x" % addr
         if addr_key in plt_addresses:
             call["to"] = plt_addresses[addr_key]
             return
 
 
-def _resolve_ghidra_calls(calls: Sequence[object], plt_addresses: dict, ghidra_base: int = 0) -> List[dict]:
+def _resolve_ghidra_calls(calls: Sequence[object], plt_addresses: dict) -> List[dict]:
     resolved: List[dict] = []
     for item in calls:
         if not isinstance(item, dict):
             continue
         call = dict(item)
         if plt_addresses:
-            _resolve_call_target(call, plt_addresses, ghidra_base)
+            _resolve_call_target(call, plt_addresses)
         resolved.append(call)
     return sorted(resolved, key=lambda item: (str(item.get("to", "")), str(item.get("from", ""))))
 
@@ -1738,26 +1734,20 @@ def _string_address_map(string_addresses: object) -> dict[int, str]:
     return address_to_string
 
 
-def _string_for_argument(argument: object, address_to_string: dict[int, str], ghidra_base: int) -> Optional[str]:
+def _string_for_argument(argument: object, address_to_string: dict[int, str]) -> Optional[str]:
     if not isinstance(argument, dict) or argument.get("kind") != "address_constant" or argument.get("string"):
         return None
     try:
         address = int(str(argument.get("address")), 16)
     except (TypeError, ValueError):
         return None
-    candidates = [address]
-    if ghidra_base and address >= ghidra_base:
-        candidates.append(address - ghidra_base)
-    for candidate in candidates:
-        if candidate in address_to_string:
-            return address_to_string[candidate]
-    return None
+    return address_to_string.get(address)
 
 
-def _arguments_with_strings(arguments: list, address_to_string: dict[int, str], ghidra_base: int) -> Optional[list]:
+def _arguments_with_strings(arguments: list, address_to_string: dict[int, str]) -> Optional[list]:
     updated_args = None
     for index, argument in enumerate(arguments):
-        text = _string_for_argument(argument, address_to_string, ghidra_base)
+        text = _string_for_argument(argument, address_to_string)
         if text is None:
             continue
         if updated_args is None:
@@ -1766,7 +1756,7 @@ def _arguments_with_strings(arguments: list, address_to_string: dict[int, str], 
     return updated_args
 
 
-def _fill_missing_strings(resolved_calls: Sequence[dict], string_addresses: object, ghidra_base: int) -> None:
+def _fill_missing_strings(resolved_calls: Sequence[dict], string_addresses: object) -> None:
     address_to_string = _string_address_map(string_addresses)
     if not address_to_string:
         return
@@ -1774,7 +1764,7 @@ def _fill_missing_strings(resolved_calls: Sequence[dict], string_addresses: obje
         arguments = call.get("arguments")
         if not isinstance(arguments, list):
             continue
-        updated_args = _arguments_with_strings(arguments, address_to_string, ghidra_base)
+        updated_args = _arguments_with_strings(arguments, address_to_string)
         if updated_args is not None:
             call["arguments"] = updated_args
 
@@ -1810,8 +1800,139 @@ def _ghidra_image_base(payload: dict) -> int:
         return 0
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _file_image_base(info: BinaryInfo) -> Optional[int]:
+    """Base of the file's own image in parser convention (None when unknown)."""
+    metadata_base = info.metadata.get("image_base")
+    if _is_int(metadata_base):
+        return metadata_base
+    if _is_int(info.image_base):
+        return info.image_base
+    return None
+
+
+def _ghidra_address_delta(info: BinaryInfo, payload: dict) -> int:
+    """Shift between Ghidra's address space and the file's own image.
+
+    Ghidra maps a program at ``file_va + (ghidra_base - file_base)``; subtracting
+    this delta from exported addresses restores the file convention (absolute
+    VAs for non-PIE, image-relative offsets for PIE). Returns 0 when either base
+    is unknown, leaving the export untouched.
+    """
+    ghidra_base = _ghidra_image_base(payload)
+    file_base = _file_image_base(info)
+    if ghidra_base <= 0 or file_base is None:
+        return 0
+    return ghidra_base - file_base
+
+
+_RAM_REPR_RE = re.compile(r"(\(ram,\s*)0x([0-9a-fA-F]+)(,\s*\d+\))")
+_HEX_ADDRESS_KEYS = {"entry", "from", "address"}
+
+
+def _rebase_hex_address(text: str, delta: int) -> str:
+    """Rebase a plain Ghidra hex address string, preserving its digit width."""
+    try:
+        rebased = int(text, 16) - delta
+    except ValueError:
+        return text
+    if rebased < 0:
+        return text
+    return "%0*x" % (len(text), rebased)
+
+
+def _rebase_auto_label(text: str, delta: int) -> str:
+    match = _AUTO_LABEL_RE.match(text)
+    if match is None:
+        return text
+    rebased = int(match.group(1), 16) - delta
+    if rebased < 0:
+        return text
+    return "%s%0*x" % (text[: match.start(1)], len(match.group(1)), rebased)
+
+
+def _rebase_ram_reprs(text: str, delta: int) -> str:
+    """Rebase ``(ram, 0x..., size)`` varnode reprs embedded in any string."""
+
+    def replace(match: re.Match) -> str:
+        rebased = int(match.group(2), 16) - delta
+        if rebased < 0:
+            return match.group(0)
+        return "%s0x%x%s" % (match.group(1), rebased, match.group(3))
+
+    return _RAM_REPR_RE.sub(replace, text)
+
+
+def _rebase_int(value: int, delta: int) -> int:
+    rebased = value - delta
+    return rebased if rebased >= 0 else value
+
+
+def _rebase_string_scalar(node: dict, key: str, value: str, delta: int) -> None:
+    if key in _HEX_ADDRESS_KEYS:
+        node[key] = _rebase_hex_address(value, delta)
+    elif key == "to":
+        node[key] = _rebase_auto_label(value, delta)
+    else:
+        node[key] = _rebase_ram_reprs(value, delta)
+
+
+def _rebase_scalar(node: dict, key: str, value: object, delta: int, kind: object, load_pointer: bool) -> bool:
+    """Rebase one scalar field in place; return True when the field was handled."""
+    if isinstance(value, str):
+        _rebase_string_scalar(node, key, value, delta)
+        return True
+    if key == "value" and _is_int(value) and (kind == "address_constant" or load_pointer):
+        node[key] = _rebase_int(value, delta)
+        return True
+    return False
+
+
+def _rebase_list(node: dict, key: str, values: list, delta: int) -> None:
+    load_inputs = node.get("op") == "LOAD" and key == "inputs"
+    for index, item in enumerate(values):
+        _rebase_ghidra_node(item, delta, load_pointer=load_inputs and index == 1)
+
+
+def _rebase_children(node: dict, key: str, value: object, delta: int) -> None:
+    if isinstance(value, dict):
+        _rebase_ghidra_node(value, delta)
+    elif isinstance(value, list):
+        _rebase_list(node, key, value, delta)
+
+
+def _rebase_ghidra_node(node: object, delta: int, load_pointer: bool = False) -> None:
+    """Recursively rebase Ghidra-space addresses inside an export structure.
+
+    Only RAM addresses shift: stack offsets, unique-space reprs, sizes and block
+    indices keep their meaning. Constant values shift only when they are known
+    addresses (address_constant arguments and LOAD pointer operands).
+    """
+    if isinstance(node, list):
+        for item in node:
+            _rebase_ghidra_node(item, delta)
+        return
+    if not isinstance(node, dict):
+        return
+    kind = node.get("kind")
+    for key, value in list(node.items()):
+        if not _rebase_scalar(node, key, value, delta, kind, load_pointer):
+            _rebase_children(node, key, value, delta)
+
+
+def _rebase_ghidra_addresses(payload: dict, delta: int) -> None:
+    """Rebase every Ghidra-space address in an export to the file convention."""
+    if delta:
+        _rebase_ghidra_node(payload, delta)
+
+
 def _merge_ghidra(info: BinaryInfo, export_path: Path) -> BinaryInfo:
     payload = _read_ghidra_payload(export_path)
+    delta = _ghidra_address_delta(info, payload)
+    _rebase_ghidra_addresses(payload, delta)
     functions = payload["functions"]
     imports = payload["imports"]
     calls = payload.get("calls", [])
@@ -1823,12 +1944,12 @@ def _merge_ghidra(info: BinaryInfo, export_path: Path) -> BinaryInfo:
         merged_funcs = set(metadata.get("function_symbols", [])) | function_names
         metadata["function_symbols"] = sorted(merged_funcs, key=lambda value: (value.lower(), value))
     plt_addresses = metadata.get("plt_addresses", {})
-    ghidra_base = _ghidra_image_base(payload)
-    resolved_calls = _resolve_ghidra_calls(calls, plt_addresses if isinstance(plt_addresses, dict) else {}, ghidra_base)
-    _fill_missing_strings(resolved_calls, metadata.get("string_addresses"), ghidra_base)
+    resolved_calls = _resolve_ghidra_calls(calls, plt_addresses if isinstance(plt_addresses, dict) else {})
+    _fill_missing_strings(resolved_calls, metadata.get("string_addresses"))
     metadata["ghidra"] = {
         "language": payload.get("language"),
         "image_base": payload.get("image_base"),
+        "address_delta": delta,
         "calls": resolved_calls,
         "cfg": payload.get("cfg") if isinstance(payload.get("cfg"), dict) else {},
     }

@@ -114,13 +114,24 @@ def _elf_dynamic_segment(data: bytes, bits: int, endian_char: str, off: int) -> 
     return _elf_dynamic_flags(data, bits, endian_char, dyn_off, dyn_size)
 
 
-def _elf_program_headers(data: bytes, bits: int, endian_char: str, phoff: int, phentsize: int, phnum: int) -> Tuple[Optional[bool], bool, bool, bool, bool, bool]:
+def _elf_phdr_vaddr(data: bytes, off: int, wide: bool, endian_char: str) -> int:
+    if wide:
+        return _u(data, off + 16, "Q", endian_char)
+    return _u(data, off + 8, "I", endian_char)
+
+
+def _lower_min(current: Optional[int], value: int) -> int:
+    return value if current is None else min(current, value)
+
+
+def _elf_program_headers(data: bytes, bits: int, endian_char: str, phoff: int, phentsize: int, phnum: int) -> Tuple[Optional[bool], bool, bool, bool, bool, bool, Optional[int]]:
     nx: Optional[bool] = None
     relro = False
     bind_now = False
     dynamic = False
     has_interp = False
     is_pie_flag = False
+    min_load_va: Optional[int] = None
     wide = bits == 64
     min_phentsize = 56 if wide else 32
     flags_at = 4 if wide else 24
@@ -130,7 +141,9 @@ def _elf_program_headers(data: bytes, bits: int, endian_char: str, phoff: int, p
             break
         p_type = _u(data, off, "I", endian_char)
         p_flags = _u(data, off + flags_at, "I", endian_char)
-        if p_type == 0x6474E551:
+        if p_type == 1:
+            min_load_va = _lower_min(min_load_va, _elf_phdr_vaddr(data, off, wide, endian_char))
+        elif p_type == 0x6474E551:
             nx = not bool(p_flags & 1)
         elif p_type == 0x6474E552:
             relro = True
@@ -141,7 +154,7 @@ def _elf_program_headers(data: bytes, bits: int, endian_char: str, phoff: int, p
             is_pie_flag |= pie_flag
         elif p_type == 3:
             has_interp = True
-    return nx, relro, bind_now, dynamic, has_interp, is_pie_flag
+    return nx, relro, bind_now, dynamic, has_interp, is_pie_flag, min_load_va
 
 
 def _dynamic_bind_now(tag: int, value: int) -> bool:
@@ -235,7 +248,7 @@ def parse_elf(data: bytes) -> BinaryInfo:
     e_type = _u(data, 16, "H", endian_char)
     entry, phoff, shoff, phentsize, phnum, shentsize, shnum, shstrndx = _elf_header_fields(data, bits, endian_char)
 
-    nx, relro, bind_now, dynamic, has_interp, is_pie_flag = _elf_program_headers(data, bits, endian_char, phoff, phentsize, phnum)
+    nx, relro, bind_now, dynamic, has_interp, is_pie_flag, min_load_va = _elf_program_headers(data, bits, endian_char, phoff, phentsize, phnum)
     sections = _elf_sections(data, bits, endian_char, shoff, shentsize, shnum, shstrndx)
     symbols, symbol_addresses, undefined_symbols, has_symtab, function_symbols = _elf_symbols(data, bits, endian_char, sections)
     values = extract_strings(data)
@@ -254,6 +267,7 @@ def parse_elf(data: bytes) -> BinaryInfo:
         mitigations={"nx": nx, "pie": pie, "stack_canary": stack_canary, "relro": relro, "aslr": e_type == 3, "fortify": fortify},
         metadata={
             "elf_type": e_type, "elf_role": _elf_role(e_type, pie),
+            "image_base": min_load_va,
             "dynamic": dynamic, "relro": relro_state, "sections": sorted({section.name for section in sections}),
             "parsed_imports": parsed_imports, "fortified_imports": fortified_imports, "string_import_hints": string_hints,
             "symbol_addresses": symbol_addresses,
@@ -766,6 +780,7 @@ def parse_pe(data: bytes) -> BinaryInfo:
         mitigations={"nx": _pe_flag(dll_chars, 0x0100), "aslr": _pe_flag(dll_chars, 0x0040), "cfg": _pe_flag(dll_chars, 0x4000), "stack_canary": stack_canary, "writable_executable": writable_executable},
         metadata={
             "dll": bool(characteristics & 0x2000), "sections": sorted(section[0] for section in sections),
+            "image_base": image_base,
             "parsed_imports": parsed_imports, "string_import_hints": string_hints,
             "symbol_addresses": {name: symbol_addresses[name] for name in sorted(symbol_addresses, key=str.lower)},
             "rwx_sections": sorted(section[0] for section in sections if (section[5] & 0x80000000) and (section[5] & 0x20000000)),
@@ -979,6 +994,7 @@ def parse_macho(data: bytes) -> BinaryInfo:
         mitigations={"nx": not scan.executable_stack, "pie": pie, "aslr": pie, "stack_canary": stack_canary},
         metadata={
             "file_type": file_type, "dylibs": sorted(set(scan.dylibs), key=str.lower),
+            "image_base": scan.text_vmaddr,
             "parsed_imports": parsed_imports, "string_import_hints": string_hints,
             "symbol_addresses": {name: symbol_addresses[name] for name in sorted(symbol_addresses, key=str.lower)},
             "rwx_sections": sorted(rwx_sections, key=str.lower),

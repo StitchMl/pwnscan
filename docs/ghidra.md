@@ -38,6 +38,21 @@ the program database. The CLI validates the schema and structure before using
 functions, imports, bounded P-code expression trees, indirect targets,
 stack-buffer sizes, saved-return offsets, and call references.
 
+## Address convention
+
+Ghidra exports addresses in its own address space, which includes the image
+base Ghidra chose at import time (for PIE ELF files this is usually
+`0x100000`, so a function at file offset `0x1200` appears as `0x101200`).
+When merging, pwnscan rebases every exported address back to the file
+convention by subtracting `ghidra image base - file image base`: absolute
+virtual addresses for non-PIE binaries, image-relative offsets for PIE. The
+applied shift is recorded as `metadata.ghidra.address_delta`, and the Ghidra
+base remains available as `metadata.ghidra.image_base`, so an address shown in
+a report maps to Ghidra as `shown + address_delta`. To paste an address into
+the Ghidra GUI, add `address_delta` (for PIE) or use it unchanged (non-PIE).
+If either base is unknown the export is left untouched and `address_delta` is
+`0`.
+
 Useful review order:
 
 - cross-reference the dangerous imports listed by `pwnscan`;

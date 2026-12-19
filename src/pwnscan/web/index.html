@@ -740,6 +740,12 @@
       font-size: 12px;
     }
 
+    .addr-ghidra {
+      color: var(--text-2);
+      padding-left: 6px;
+      border-left: 1px solid var(--border);
+    }
+
     .copy-btn {
       background: transparent;
       border: 1px solid var(--border);
@@ -1041,6 +1047,84 @@
         return "0x" + num.toString(16);
       }
 
+      function addressInfo(bin) {
+        const meta = (bin && bin.metadata) || {};
+        const ghidra = meta.ghidra || {};
+        const rawBase = typeof ghidra.image_base === "string" ? parseInt(ghidra.image_base, 16) : NaN;
+        const pie = Boolean((bin && bin.mitigations) && bin.mitigations.pie);
+        return {
+          delta: typeof ghidra.address_delta === "number" ? ghidra.address_delta : 0,
+          ghidraBase: Number.isNaN(rawBase) ? null : rawBase,
+          fileBase: typeof meta.image_base === "number" ? meta.image_base : null,
+          pie,
+          convention: pie ? "offset (PIE)" : "VA assoluta",
+        };
+      }
+
+      function currentAddressInfo() {
+        const item = currentItem();
+        return addressInfo(item ? item.report.binary : null);
+      }
+
+      function ghidraHex(value, info) {
+        return formatHex(value + info.delta);
+      }
+
+      function ghidraCopyButton(value, info) {
+        if (!info.delta || typeof value !== "number" || Number.isNaN(value)) return null;
+        const gHex = ghidraHex(value, info);
+        const btn = makeCopyButton(gHex, "Ghidra");
+        btn.title = `Copia ${gHex}: forma nello spazio di Ghidra (base ${formatHex(info.ghidraBase)}), pronta da incollare in Ghidra`;
+        return btn;
+      }
+
+      function packExpr(value, info, packFn) {
+        if (info.pie) return `${packFn}(BASE + ${formatHex(value)})`;
+        return `${packFn}(${formatHex(value)})`;
+      }
+
+      function makePackButton(value, info, packFn) {
+        const expr = packExpr(value, info, packFn);
+        const btn = makeCopyButton(expr, packFn);
+        btn.title = info.pie
+          ? `Copia: ${expr} — sostituisci BASE con la base runtime leakata`
+          : `Copia: ${expr}`;
+        return btn;
+      }
+
+      function addressChip(value, info, packFn) {
+        const hex = formatHex(value);
+        const children = [
+          el("span", { text: hex, title: `Convenzione file: ${info.convention}` }),
+          makeCopyButton(hex, `Copia ${hex}`),
+        ];
+        if (info.delta) {
+          children.push(el("span", {
+            className: "addr-ghidra",
+            text: `Ghidra ${ghidraHex(value, info)}`,
+            title: `Stessa locazione nello spazio di Ghidra (base ${formatHex(info.ghidraBase)})`,
+          }));
+        }
+        children.push(ghidraCopyButton(value, info));
+        children.push(makePackButton(value, info, packFn));
+        return el("span", { className: "addr-chip" }, children);
+      }
+
+      function callsiteCell(call, info) {
+        const raw = typeof call.from === "string" ? call.from : "";
+        const value = parseInt(raw, 16);
+        if (!raw || Number.isNaN(value)) return [el("span", { text: raw || "-" })];
+        const children = [
+          el("span", { text: raw, title: `Convenzione file: ${info.convention}` }),
+          makeCopyButton(raw, "Copia"),
+        ];
+        if (info.delta) {
+          children.push(el("span", { className: "addr-ghidra", text: `→ ${ghidraHex(value, info)}` }));
+        }
+        children.push(ghidraCopyButton(value, info));
+        return children;
+      }
+
       function sortItemsBySeverity(items) {
         return [...items].sort((a, b) => {
           const sa = SEVERITY_RANK[a.meta.top_severity] ?? 9;
@@ -1221,15 +1305,29 @@
           badges.appendChild(el("span", { className: "badge badge-ghidra", text: "Cache .ghidra.json" }));
         }
 
+        const addrInfo = addressInfo(bin);
+        const hasEntry = typeof bin.entrypoint === "number";
         const entryHex = formatHex(bin.entrypoint);
+        const entryText = !hasEntry ? "unknown"
+          : addrInfo.delta ? `${entryHex} → Ghidra ${ghidraHex(bin.entrypoint, addrInfo)}`
+            : entryHex;
         const grid = $("metaGrid");
-        grid.replaceChildren(
+        const cells = [
           metaCell("Format", `${bin.format} ${bin.bits}-bit`),
           metaCell("Arch / Endian", `${bin.architecture} (${bin.endian})`),
-          metaCell("Entrypoint", entryHex, bin.entrypoint !== null ? entryHex : null),
+          metaCell("Entrypoint", entryText, hasEntry ? entryHex : null,
+            hasEntry ? ghidraCopyButton(bin.entrypoint, addrInfo) : null),
+          metaCell("Convenzione", addrInfo.convention),
+          metaCell("Image base (file)", addrInfo.fileBase === null ? "—" : formatHex(addrInfo.fileBase),
+            addrInfo.fileBase === null ? null : formatHex(addrInfo.fileBase)),
           metaCell("Size", `${report.size.toLocaleString()} bytes`),
           metaCell("SHA-256", report.sha256, report.sha256),
-        );
+        ];
+        if (addrInfo.ghidraBase !== null) {
+          const deltaLabel = addrInfo.delta ? ` (Δ ${formatHex(addrInfo.delta)})` : "";
+          cells.push(metaCell(`Ghidra base${deltaLabel}`, formatHex(addrInfo.ghidraBase), formatHex(addrInfo.ghidraBase)));
+        }
+        grid.replaceChildren(...cells);
 
         const mitRow = $("mitigationsRow");
         mitRow.replaceChildren();
@@ -1246,12 +1344,13 @@
         renderImportsAndGhidra();
       }
 
-      function metaCell(label, value, copyValue) {
+      function metaCell(label, value, copyValue, extra) {
         return el("div", { className: "meta-cell" }, [
           el("div", { className: "meta-label", text: label }),
           el("div", { className: "meta-value" }, [
             el("span", { text: value, title: value }),
             copyValue ? makeCopyButton(copyValue, "Copia") : null,
+            extra || null,
           ]),
         ]);
       }
@@ -1259,6 +1358,7 @@
       function renderFindings() {
         const item = currentItem();
         if (!item) return;
+        const addrInfo = currentAddressInfo();
         const sevFilter = $("severityFilter").value;
         const confFilter = $("confidenceFilter").value;
         const query = $("findingsSearch").value.trim().toLowerCase();
@@ -1324,6 +1424,7 @@
                 return el("li", { className: "evidence-item" + (isGuarded ? " guarded" : "") }, [
                   el("span", { text: ev + " " }),
                   hexMatches ? makeCopyButton(hexMatches[0], `Copia ${hexMatches[0]}`) : null,
+                  hexMatches ? ghidraCopyButton(parseInt(hexMatches[0], 16), addrInfo) : null,
                 ]);
               })),
             );
@@ -1378,6 +1479,7 @@
         const gadgets = meta.gadgets || {};
         const usefulStrings = meta.useful_strings || {};
         const packFn = bin.bits === 32 ? "p32" : "p64";
+        const addrInfo = addressInfo(bin);
 
         const winEntries = Object.entries(symbolAddrs).filter(([name]) => {
           const lower = name.toLowerCase();
@@ -1390,6 +1492,13 @@
         const root = $("primitivesContent");
         root.replaceChildren();
 
+        if (addrInfo.pie || addrInfo.delta) {
+          const notes = [`indirizzi in convenzione file (${addrInfo.convention})`];
+          if (addrInfo.pie) notes.push("per lo sfruttamento runtime usa base + offset: sostituisci BASE con il leak");
+          if (addrInfo.delta) notes.push(`la forma "Ghidra" aggiunge la base di caricamento di Ghidra (Δ ${formatHex(addrInfo.delta)}): incollala nel campo "Go to address" di Ghidra`);
+          root.appendChild(el("div", { className: "card muted", text: notes.join("; ") + "." }));
+        }
+
         // 1. Win / Useful Symbols
         root.appendChild(el("div", { className: "section-heading" }, [
           el("span", { text: `Win & Useful Symbols (${winEntries.length})` }),
@@ -1398,6 +1507,7 @@
           root.appendChild(buildAddressTable(
             winEntries.map(([name, addr]) => ({ label: name, addrs: [addr] })),
             packFn,
+            addrInfo,
           ));
         } else {
           root.appendChild(el("div", { className: "card muted", text: "Nessun simbolo win/flag/shell indirizzato rilevato." }));
@@ -1412,6 +1522,7 @@
           root.appendChild(buildAddressTable(
             gadgetEntries.map(([name, addrs]) => ({ label: name, addrs: Array.isArray(addrs) ? addrs : [addrs] })),
             packFn,
+            addrInfo,
           ));
         } else {
           root.appendChild(el("div", { className: "card muted", text: "Nessun gadget ROP rilevato." }));
@@ -1426,22 +1537,16 @@
           root.appendChild(buildAddressTable(
             stringEntries.map(([text, addrs]) => ({ label: JSON.stringify(text), addrs: Array.isArray(addrs) ? addrs : [addrs] })),
             packFn,
+            addrInfo,
           ));
         } else {
           root.appendChild(el("div", { className: "card muted", text: "Nessuna stringa utile indirizzata rilevata." }));
         }
       }
 
-      function buildAddressTable(rows, packFn) {
+      function buildAddressTable(rows, packFn, addrInfo) {
         const tbody = el("tbody", {}, rows.map(({ label, addrs }) => {
-          const addrNodes = addrs.slice(0, 6).map((addr) => {
-            const hex = formatHex(addr);
-            return el("span", { className: "addr-chip" }, [
-              el("span", { text: hex }),
-              makeCopyButton(hex, `Copia ${hex}`),
-              makeCopyButton(`${packFn}(${hex})`, packFn),
-            ]);
-          });
+          const addrNodes = addrs.slice(0, 6).map((addr) => addressChip(addr, addrInfo, packFn));
           return el("tr", {}, [
             el("td", { className: "mono", text: label }),
             el("td", {}, addrNodes),
@@ -1451,7 +1556,7 @@
           el("table", {}, [
             el("thead", {}, el("tr", {}, [
               el("th", { text: "Primitive" }),
-              el("th", { text: "Indirizzi (pwntools)" }),
+              el("th", { text: addrInfo && addrInfo.delta ? "Indirizzi (file → Ghidra, pwntools)" : "Indirizzi (pwntools)" }),
             ])),
             tbody,
           ]),
@@ -1467,6 +1572,7 @@
         const symbols = bin.symbols || [];
         const symAddrs = meta.symbol_addresses || {};
         const ghidraCalls = (meta.ghidra && Array.isArray(meta.ghidra.calls)) ? meta.ghidra.calls : [];
+        const addrInfo = addressInfo(bin);
 
         $("countImports").textContent = String(imports.length);
         updateGhidraControls(item);
@@ -1498,8 +1604,9 @@
               if (typeof addr === "number") {
                 const hex = formatHex(addr);
                 return el("span", { className: "addr-chip" }, [
-                  el("span", { text: `${sym} @ ${hex}` }),
+                  el("span", { text: `${sym} @ ${hex}`, title: `Convenzione file: ${addrInfo.convention}` }),
                   makeCopyButton(hex, "Copia"),
+                  ghidraCopyButton(addr, addrInfo),
                 ]);
               }
               return el("span", { className: "chip", text: sym });
@@ -1527,7 +1634,7 @@
               el("tbody", {}, filteredCalls.slice(0, 300).map((c) => el("tr", {}, [
                 el("td", { className: "mono", text: c.function || "-" }),
                 el("td", { className: "mono", text: c.to || "-" }),
-                el("td", { className: "mono", text: c.from || "-" }),
+                el("td", { className: "mono" }, callsiteCell(c, addrInfo)),
               ]))),
             ]),
           ]));
